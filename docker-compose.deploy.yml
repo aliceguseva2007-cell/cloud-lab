@@ -1,0 +1,19 @@
+# Оверрайд для деплоя уже собранного образа из реестра (лабораторная 3).
+#
+# Базовый docker-compose.yml собирает бэкенд из исходников (`build: ./backend`).
+# Для деплоя и отката нам нужен конкретный, заранее опубликованный образ, поэтому
+# здесь мы подменяем сборку на `image:`. Тег обязателен, так исключается
+# случайный деплой `latest`.
+#
+#   APP_IMAGE=ghcr.io/mansurwasd/cloud-lab:<тег> \
+#     docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --no-build
+services:
+  backend:
+    image: "${APP_IMAGE:?APP_IMAGE is not set: a concrete image tag is required}"
+    ports:
+      - "5000:5000"
+
+  # Фронтенд не меняется между версиями бэкенда, поэтому его образ собирается
+  # один раз и переиспользуется: с `--no-build` compose не станет собирать его заново.
+  frontend:
+    image: "${FRONTEND_IMAGE:-cloud-lab-frontend:local}"

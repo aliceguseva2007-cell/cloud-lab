@@ -1,0 +1,151 @@
+# Откат на предыдущую рабочую версию (лабораторная 3, со звёздочкой).
+#
+# Запускается вручную из вкладки Actions → «Откат (rollback)» → Run workflow.
+# Нужно указать тег образа, на который возвращаемся: полный sha коммита
+# (например, 885e01e...) или версию (v1.0.0). Тег latest тоже подойдёт,
+# но он плавающий, поэтому в отчёте основной способ это sha.
+#
+# Необязательный вход broken_tag нужен для демонстрации «боевого» сценария:
+# если он задан, джоба сначала поднимет заведомо битую версию, убедится,
+# что /api/health не отвечает, и только потом откатится на image_tag.
+# Без broken_tag джоба просто поднимает указанный рабочий образ.
+#
+# Джоба делает ровно то же, что делает человек руками при откате:
+#   docker compose -f docker-compose.yml -f docker-compose.deploy.yml \
+#     up -d --no-build   (с APP_IMAGE=<образ>:<старый тег>)
+# и замеряет, сколько времени прошло от команды до первого успешного ответа.
+name: Откат (rollback)
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: 'Тег рабочего образа, на который откатываемся (sha коммита или vX.Y.Z)'
+        required: true
+        type: string
+      broken_tag:
+        description: 'Тег заведомо битого образа: если задан, сначала поднимем его и покажем сломанный прод'
+        required: false
+        default: ''
+        type: string
+      reason:
+        description: 'Почему откатываемся (попадёт в summary)'
+        required: false
+        default: 'прод сломан, возвращаемся на предыдущую рабочую версию'
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  rollback:
+    name: Откат на ${{ inputs.image_tag }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Имя образа
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          # APP_IMAGE нужен всем шагам джобы: docker compose мержит и
+          # docker-compose.deploy.yml, где эта переменная обязательна.
+          echo "APP_IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:${{ inputs.image_tag }}" >> "$GITHUB_ENV"
+
+      - name: Логин в GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Проверить, что такой образ существует
+        run: |
+          set -euo pipefail
+          docker manifest inspect "${{ steps.image.outputs.name }}:${{ inputs.image_tag }}" > /dev/null
+          echo "Образ ${{ steps.image.outputs.name }}:${{ inputs.image_tag }} найден в реестре"
+
+      - name: .env для стека
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          pass="${DB_PASSWORD:-$(openssl rand -hex 16)}"
+          printf 'DB_NAME=lab0db\nDB_USER=postgres\nDB_PASSWORD=%s\n' "$pass" > .env
+
+      - name: Сборка фронтенда
+        run: docker compose -f docker-compose.yml -f docker-compose.deploy.yml build frontend
+
+      # Если передан broken_tag, сначала поднимаем заведомо битую версию и
+      # убеждаемся, что сервис мёртв (иначе откатываться было бы не от чего).
+      - name: Прод сломан? Поднимаем битую версию
+        if: inputs.broken_tag != ''
+        env:
+          APP_IMAGE: ${{ steps.image.outputs.name }}:${{ inputs.broken_tag }}
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --no-build
+          # Даём контейнеру время упасть на старте и убеждаемся, что он
+          # остаётся мёртвым: /api/health не отвечает ни разу за 15 секунд.
+          alive=0
+          for _ in $(seq 1 15); do
+            if curl -fsS http://localhost:8080/api/health >/dev/null 2>&1; then alive=1; fi
+            sleep 1
+          done
+          docker compose -f docker-compose.yml -f docker-compose.deploy.yml ps
+          if [ "$alive" -ne 0 ]; then
+            echo '::error::битая версия внезапно жива, откат не из чего делать'
+            exit 1
+          fi
+          echo "Битая версия ${APP_IMAGE} поднята, /api/health не отвечает (сервис сломан)"
+
+      # --- здесь начинается замер времени отката ---
+      - name: Откат
+        run: |
+          set -euo pipefail
+          start=$(date +%s%3N)
+          echo "START_MS=$start" >> "$GITHUB_ENV"
+          docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --no-build
+
+      - name: Проверка, что сервис снова живой
+        run: |
+          set -euo pipefail
+          ok=0
+          for _ in $(seq 1 30); do
+            # Ждём и health, и /api/notes: второй ходит в БД и подтверждает,
+            # что поднялся не только gunicorn, но и весь стек.
+            if curl -fsS http://localhost:8080/api/health >/dev/null 2>&1 \
+               && curl -fsS http://localhost:8080/api/notes >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          end=$(date +%s%3N)
+          took=$(( end - START_MS ))
+          if [ "$ok" -ne 1 ]; then
+            echo '::error::сервис не поднялся после отката за 30 секунд'
+            docker compose -f docker-compose.yml -f docker-compose.deploy.yml ps
+            docker compose -f docker-compose.yml -f docker-compose.deploy.yml logs --tail 50 backend db
+            exit 1
+          fi
+          echo "TIMEOUT_MS=$took" >> "$GITHUB_ENV"
+
+          health=$(curl -fsS http://localhost:8080/api/health)
+          notes=$(curl -fsS http://localhost:8080/api/notes)
+
+          {
+            echo '## Откат выполнен'
+            echo ''
+            echo "| Параметр | Значение |"
+            echo "| --- | --- |"
+            echo "| Образ | \`${{ steps.image.outputs.name }}:${{ inputs.image_tag }}\` |"
+            echo "| Причина | ${{ inputs.reason }} |"
+            echo "| Время отката (команда → живой ответ) | **$(( took / 1000 )),$(( took % 1000 / 100 )) с** |"
+            echo ''
+            echo '```'
+            echo "GET /api/health -> $health"
+            echo "GET /api/notes  -> $notes"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Откат занял ${took} мс"
+          docker compose -f docker-compose.yml -f docker-compose.deploy.yml ps

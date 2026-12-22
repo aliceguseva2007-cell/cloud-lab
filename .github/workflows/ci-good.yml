@@ -1,0 +1,282 @@
+# «Хороший» пайплайн из лабораторной 3.
+#
+# Этапы: проверка кода (ruff + pytest) → сборка образа → скан Trivy →
+# публикация в GHCR → деплой → проверка живого сервиса через curl.
+#
+# Чем отличается от ci-bad.yml:
+#   * все actions закреплены по коммиту (sha), а не по плавающей ветке;
+#   * секретов в файле нет: логин в GHCR идёт через secrets.GITHUB_TOKEN;
+#   * падение линтера или тестов останавливает пайплайн: деплой просто не запустится;
+#   * кэшируются и зависимости Python (cache: pip), и слои образа (type=gha);
+#   * у образа есть неизменяемые теги: полный sha коммита и версия из git-тега
+#     (v1.0.0 и т.п.); latest ставится только на main;
+#   * образ сканируется ДО публикации, CRITICAL-уязвимости блокируют пайплайн;
+#   * деплой идёт только после успешной публикации, а в конце curl проверяет,
+#     что живой сервис реально отвечает.
+name: CI (хороший пайплайн)
+
+on:
+  push:
+    branches: [main, 'lab3*']
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dockerfile:
+        description: 'Какой Dockerfile собирать'
+        type: choice
+        default: Dockerfile.good
+        options:
+          - Dockerfile.good
+          - Dockerfile.fat
+          - Dockerfile.bad
+          - Dockerfile.broken
+      publish:
+        description: 'Публиковать образ в GHCR и деплоить'
+        type: boolean
+        default: true
+      break_tests:
+        description: 'Демонстрация: добавить заведомо падающий тест'
+        type: boolean
+        default: false
+      scan_gate_severity:
+        description: 'Порог шлюза безопасности (CRITICAL или CRITICAL,HIGH)'
+        type: string
+        default: CRITICAL
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: '3.12'
+
+jobs:
+  lint-test:
+    name: Проверка кода
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Зависимости
+        run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: Линтер (ruff)
+        run: ruff check .
+
+      - name: Демонстрация красного прогона
+        if: inputs.break_tests
+        run: |
+          cat > backend/tests/test_demo_failure.py <<'PY'
+          def test_demo_failure():
+              assert False, "специально сломанный тест для демонстрации"
+          PY
+
+      - name: Тесты (pytest)
+        run: pytest -q backend/tests
+
+  build-scan-push:
+    name: Сборка, скан, публикация
+    needs: lint-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.image.outputs.name }}
+      tag: ${{ github.sha }}
+      pushed: ${{ steps.publish.outputs.pushed }}
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Имя образа
+        id: image
+        # GHCR принимает только имя в нижнем регистре, а в github.repository
+        # владелец может быть с заглавными буквами.
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Публикуем?
+        id: publish
+        # Из pull_request токен только на чтение, поэтому публикуем лишь при push
+        # в наш репозиторий (ветка или тег) или при ручном запуске, где явно
+        # попросили публиковать.
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] \
+             || { [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish }}" = "true" ]; }; then
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Логин в GHCR
+        if: steps.publish.outputs.pushed == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Теги и метки
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=raw,value=${{ github.sha }}
+            type=sha,format=short,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # Собираем локально (load: true), чтобы просканировать образ ДО публикации.
+      - name: Сборка образа
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/${{ inputs.dockerfile || 'Dockerfile.good' }}
+          load: true
+          tags: app:scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Скан Trivy (полный отчёт)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: app:scan
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: false
+          exit-code: '0'
+          output: trivy-report.txt
+
+      - name: Показать отчёт в логе и summary
+        if: always()
+        run: |
+          if [ -s trivy-report.txt ]; then
+            cat trivy-report.txt
+            { echo '## Trivy: уязвимости образа'; echo '```'; head -c 60000 trivy-report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'trivy-report.txt пуст: либо уязвимостей нет, либо скан не отработал'
+          fi
+
+      - name: Артефакт с отчётом
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: trivy-report.txt
+          if-no-files-found: warn
+
+      # Шлюз: пропускаем дальше только образ без исправимых CRITICAL.
+      # Неисправимые (fix недоступен у вендора) видны в полном отчёте выше.
+      - name: Шлюз безопасности
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: app:scan
+          format: table
+          severity: ${{ inputs.scan_gate_severity || 'CRITICAL' }}
+          ignore-unfixed: true
+          exit-code: '1'
+
+      # Вторая сборка не пересобирает слои: они уже в кэше GHA (cache-from),
+      # поэтому шаг занимает секунды и просто публикует образ с нужными тегами.
+      - name: Публикация в GHCR
+        if: steps.publish.outputs.pushed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/${{ inputs.dockerfile || 'Dockerfile.good' }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  deploy:
+    name: Деплой и проверка
+    needs: build-scan-push
+    if: needs.build-scan-push.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    # packages: read нужен, чтобы вытянуть только что опубликованный образ из GHCR.
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Получить код
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Имя образа
+        id: image
+        run: |
+          echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          # APP_IMAGE нужен всем шагам джобы: docker compose мержит и
+          # docker-compose.deploy.yml, где эта переменная обязательна.
+          echo "APP_IMAGE=${{ needs.build-scan-push.outputs.image }}:${{ needs.build-scan-push.outputs.tag }}" >> "$GITHUB_ENV"
+
+      - name: Логин в GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: .env для стека
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          pass="${DB_PASSWORD:-$(openssl rand -hex 16)}"
+          printf 'DB_NAME=lab0db\nDB_USER=postgres\nDB_PASSWORD=%s\n' "$pass" > .env
+
+      - name: Сборка фронтенда
+        run: docker compose -f docker-compose.yml -f docker-compose.deploy.yml build frontend
+
+      - name: Запуск стека
+        run: docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --no-build
+
+      - name: Проверка живого сервиса
+        run: |
+          set -euo pipefail
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/api/health >/dev/null 2>&1; then ok=1; break; fi
+            sleep 2
+          done
+          docker compose -f docker-compose.yml -f docker-compose.deploy.yml ps
+          if [ "$ok" -ne 1 ]; then
+            echo '::error::сервис не поднялся: /api/health не ответил за 60 секунд'
+            docker compose -f docker-compose.yml -f docker-compose.deploy.yml logs --tail 50 backend
+            exit 1
+          fi
+          # /api/health не ходит в БД, а /api/notes ходит. Ждём готовности базы,
+          # чтобы POST ниже не упал из-за ещё не поднявшегося postgres.
+          api=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8080/api/notes >/dev/null 2>&1; then api=1; break; fi
+            sleep 2
+          done
+          if [ "$api" -ne 1 ]; then
+            echo '::error::API не отвечает: база не готова или бэкенд не подключился'
+            docker compose -f docker-compose.yml -f docker-compose.deploy.yml logs --tail 50 db backend
+            exit 1
+          fi
+          echo '--- GET /api/health (через nginx) ---'
+          curl -fsS http://localhost:8080/api/health; echo
+          echo '--- POST /api/notes ---'
+          curl -fsS -X POST http://localhost:8080/api/notes \
+            -H 'Content-Type: application/json' -d '{"text":"заметка из CI"}'; echo
+          echo '--- GET /api/notes ---'
+          curl -fsS http://localhost:8080/api/notes; echo

@@ -1,0 +1,60 @@
+# АНТИПРИМЕР: «плохой» пайплайн из лабораторной 3.
+#
+# Здесь намеренно собраны типичные ошибки, из-за которых CI/CD превращается
+# в имитацию:
+#   1. действия подключены по плавающим веткам (@main): версия меняется без нас;
+#   2. пароли захардкожены прямо в yml и видны любому, у кого есть доступ к репозиторию;
+#   3. ошибки линтера и упавшие тесты не останавливают пайплайн (`|| true`);
+#   4. образ собирается и публикуется только с тегом latest, откатиться не на что;
+#   5. образ не сканируется на уязвимости;
+#   6. деплой идёт из любой ветки, в том числе из сломанной, и собирает образ прямо
+#      на «проде» (`--build`), поэтому что именно там запущено, неизвестно.
+#
+# Запускается только вручную, чтобы не мешать нормальному пайплайну.
+name: CI (плохой пайплайн)
+
+on:
+  workflow_dispatch:
+
+env:
+  # ПЛОХО: секреты в открытом виде в файле пайплайна
+  DB_NAME: lab0db
+  DB_USER: postgres
+  DB_PASSWORD: 12345678
+  IMAGE: ghcr.io/mansurwasd/cloud-lab
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      # ПЛОХО: плавающая ссылка вместо закреплённого коммита
+      - uses: actions/checkout@main
+
+      - uses: actions/setup-python@main
+        with:
+          python-version: "3.12"
+
+      - name: Установка зависимостей
+        run: pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: Линтер (ошибки игнорируются)
+        run: ruff check . || true
+
+      - name: Тесты (падения игнорируются)
+        run: pytest -q backend/tests || true
+
+      - name: Сборка образа
+        run: docker build -f backend/Dockerfile.bad -t "$IMAGE:latest" ./backend
+
+      - name: Публикация образа
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:latest"
+
+      - name: Деплой (собираем прямо на «проде»)
+        run: |
+          printf 'DB_NAME=%s\nDB_USER=%s\nDB_PASSWORD=%s\n' "$DB_NAME" "$DB_USER" "$DB_PASSWORD" > .env
+          docker compose up -d --build
+
+      - name: Проверка сервиса
+        run: curl -fsS http://localhost:8080/api/health

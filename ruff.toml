@@ -1,0 +1,10 @@
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# В тестах app импортируется после правки sys.path, это осознанно.
+"backend/tests/*" = ["E402"]
